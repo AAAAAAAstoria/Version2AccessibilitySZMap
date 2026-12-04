@@ -20,6 +20,7 @@
   var map = null;
   var markerLayer = null;
   var infoWindow = null;
+  var cleanupPopupScroll = null;
   var filters = { category: '全部', tier: '全部', photo: '全部' };
 
   /* ---------------- SVG 图钉 ---------------- */
@@ -147,7 +148,7 @@
          '<div class="d">测评日期:' + esc(loc.date || '—') + ' · 评分由系统依据测评记录自动生成</div></div>';
     h += '</div></div>'; // score-row, iw-head
 
-    h += '<div class="iw-body">';
+    h += '<div class="iw-scroll-area"><div class="iw-body" id="iw-details-body"><div class="iw-content">';
 
     // 无障碍情况
     h += '<div class="iw-sec-title">无障碍情况</div>';
@@ -179,11 +180,113 @@
       h += reviewBlock(key, loc.review[key], REVIEW_TAG_CLASS[key] || 'summary');
     });
 
-    h += '</div></div>'; // iw-body, iw
+    h += '</div></div><div class="iw-scrollbar" role="scrollbar" tabindex="0" ' +
+         'aria-label="详情内容滚动条" aria-controls="iw-details-body" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>' +
+         '<div class="iw-scrollbar-thumb"></div></div></div></div>';
     return h;
   }
 
+  // 手机使用独立的可拖动滚动条，避免依赖系统自动隐藏的原生滚动条。
+  function initPopupScroll() {
+    var frame = requestAnimationFrame(function () {
+      var area = document.querySelector('.iw-scroll-area');
+      if (!area) return;
+      var body = area.querySelector('.iw-body');
+      var content = area.querySelector('.iw-content');
+      var rail = area.querySelector('.iw-scrollbar');
+      var thumb = rail.firstElementChild;
+      var mobile = window.matchMedia('(max-width: 720px), (pointer: coarse)');
+      var drag = null;
+
+      function update() {
+        var overflow = body.scrollHeight > body.clientHeight + 1;
+        area.classList.toggle('has-scrollbar', mobile.matches && overflow);
+        rail.hidden = !mobile.matches || !overflow;
+        if (rail.hidden) return;
+        var height = Math.min(rail.clientHeight, Math.max(44, rail.clientHeight * body.clientHeight / body.scrollHeight));
+        var max = body.scrollHeight - body.clientHeight;
+        var scroll = Math.max(0, Math.min(max, body.scrollTop));
+        thumb.style.height = height + 'px';
+        thumb.style.transform = 'translateY(' + ((rail.clientHeight - height) * scroll / max) + 'px)';
+        rail.setAttribute('aria-valuenow', Math.round(scroll / max * 100));
+      }
+
+      function pointerDown(e) {
+        if (!e.isPrimary || e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var travel = rail.clientHeight - thumb.offsetHeight;
+        if (travel <= 0) return;
+        if (e.target !== thumb) {
+          body.scrollTop = (e.clientY - rail.getBoundingClientRect().top - thumb.offsetHeight / 2) / travel * (body.scrollHeight - body.clientHeight);
+        }
+        drag = { id: e.pointerId, y: e.clientY, scroll: body.scrollTop };
+        rail.setPointerCapture(e.pointerId);
+        update();
+      }
+
+      function pointerMove(e) {
+        if (!drag || drag.id !== e.pointerId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var travel = rail.clientHeight - thumb.offsetHeight;
+        if (travel > 0) body.scrollTop = drag.scroll + (e.clientY - drag.y) / travel * (body.scrollHeight - body.clientHeight);
+        update();
+      }
+
+      function pointerEnd() { drag = null; }
+      function stopMapGesture(e) { if (mobile.matches) e.stopPropagation(); }
+      function keyDown(e) {
+        var step = body.clientHeight * 0.9;
+        if (e.key === 'ArrowDown') body.scrollTop += 40;
+        else if (e.key === 'ArrowUp') body.scrollTop -= 40;
+        else if (e.key === 'PageDown') body.scrollTop += step;
+        else if (e.key === 'PageUp') body.scrollTop -= step;
+        else if (e.key === 'Home') body.scrollTop = 0;
+        else if (e.key === 'End') body.scrollTop = body.scrollHeight;
+        else return;
+        e.preventDefault();
+        e.stopPropagation();
+        update();
+      }
+
+      body.addEventListener('scroll', update, { passive: true });
+      rail.addEventListener('pointerdown', pointerDown);
+      rail.addEventListener('pointermove', pointerMove);
+      rail.addEventListener('pointerup', pointerEnd);
+      rail.addEventListener('pointercancel', pointerEnd);
+      rail.addEventListener('lostpointercapture', pointerEnd);
+      rail.addEventListener('keydown', keyDown);
+      var gestures = ['pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchmove', 'touchend', 'mousedown', 'wheel'];
+      gestures.forEach(function (type) { area.addEventListener(type, stopMapGesture, { passive: true }); });
+      window.addEventListener('resize', update);
+      var observer = window.ResizeObserver ? new ResizeObserver(update) : null;
+      if (observer) { observer.observe(body); observer.observe(content); }
+      // 图片加载、展开评价或切换手机横竖屏后同步滑块。
+      content.addEventListener('load', update, true);
+      var mutations = new MutationObserver(update);
+      mutations.observe(content, { childList: true, subtree: true, attributes: true });
+      update();
+      cleanupPopupScroll = function () {
+        body.removeEventListener('scroll', update);
+        window.removeEventListener('resize', update);
+        if (observer) observer.disconnect();
+        mutations.disconnect();
+        content.removeEventListener('load', update, true);
+        rail.removeEventListener('pointerdown', pointerDown);
+        rail.removeEventListener('pointermove', pointerMove);
+        rail.removeEventListener('pointerup', pointerEnd);
+        rail.removeEventListener('pointercancel', pointerEnd);
+        rail.removeEventListener('lostpointercapture', pointerEnd);
+        rail.removeEventListener('keydown', keyDown);
+        gestures.forEach(function (type) { area.removeEventListener(type, stopMapGesture); });
+      };
+    });
+    cleanupPopupScroll = function () { cancelAnimationFrame(frame); };
+  }
+
   function openPopup(loc) {
+    if (cleanupPopupScroll) cleanupPopupScroll();
     var pos = new TMap.LatLng(loc.lat, loc.lng);
     var html = popupHtml(loc);
     if (!infoWindow) {
@@ -200,6 +303,7 @@
       infoWindow.setContent(html);
     }
     infoWindow.open();
+    initPopupScroll();
   }
 
   function focusLocation(loc, zoom) {
@@ -341,7 +445,7 @@
       if (!e.target.closest('.search-card')) results.classList.remove('show');
     });
 
-        function selectResult(id) {
+    function selectResult(id) {
       var loc = window.LOCATIONS.find(function (l) { return l.id === id; });
       if (!loc) return;
       results.classList.remove('show');
@@ -349,19 +453,15 @@
       clearBtn.style.display = 'block';
       focusLocation(loc, 15);
     }
-    // 修复移动端滑动逻辑
-    document.addEventListener('touchstart', function(e) {
-      var iwBody = e.target.closest('.iw-body');
-      if (iwBody) e.stopPropagation(); 
-    }, { passive: true });
 
-    // 统一处理弹窗点击(关闭与展开)
+    // 弹窗内按钮(事件代理)
     document.addEventListener('click', function (e) {
       var actBtn = e.target.closest('[data-act]');
       if (!actBtn) return;
       var act = actBtn.dataset.act;
       if (act === 'close') {
-        if (infoWindow) infoWindow.close();
+        if (cleanupPopupScroll) { cleanupPopupScroll(); cleanupPopupScroll = null; }
+        infoWindow && infoWindow.close();
       } else if (act === 'expand') {
         var block = actBtn.parentNode;
         block.querySelector('.rv-short').style.display = 'none';
